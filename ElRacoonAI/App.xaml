@@ -1,0 +1,12 @@
+﻿<Application x:Class="ElRacoonAI.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:converters="clr-namespace:ElRacoonAI.Converters">
+    <Application.Resources>
+        <converters:BoolToAlignmentConverter x:Key="AlignConverter"/>
+        <converters:EqualValueConverter x:Key="EqualConverter"/>
+        <converters:InverseBoolToVisibilityConverter x:Key="InverseBoolToVis"/>
+        <converters:EqualObjectConverter x:Key="EqualObjectConverter"/>
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>        
+    </Application.Resources>
+</Application>
