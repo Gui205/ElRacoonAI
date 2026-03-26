@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using ElRacoonAI.Models;
@@ -7,27 +8,28 @@ namespace ElRacoonAI.Services;
 
 /// <summary>
 /// Orchestre les appels à Ollama :
-///   1. S'assure que le modèle est chargé via ModelManager
-///   2. Construit le payload avec le system prompt du profil
+///   1. Construit le payload avec le system prompt du profil
+///   2. Injecte la date/heure courante en tête du system prompt
 ///   3. Stream les tokens via OllamaHttpClient
 /// </summary>
 public class OllamaService
 {
     private readonly OllamaHttpClient _http;
-    private readonly ModelManager _modelManager;
+    private readonly ModelManager     _modelManager;
+    private readonly ConfigService    _config;
 
-    public OllamaService(OllamaHttpClient http, ModelManager modelManager)
+    public OllamaService(
+        OllamaHttpClient http,
+        ModelManager modelManager,
+        ConfigService config)
     {
-        _http = http;
+        _http         = http;
         _modelManager = modelManager;
+        _config       = config;
     }
 
     // ── Streaming principal ────────────────────────────────────────────
 
-    /// <summary>
-    /// Stream une réponse token par token pour le profil actif.
-    /// Gère automatiquement le thinking block (balises &lt;think&gt;).
-    /// </summary>
     public async IAsyncEnumerable<StreamToken> StreamAsync(
         IProfile profile,
         IReadOnlyList<Message> history,
@@ -35,70 +37,89 @@ public class OllamaService
         WebContext? web = null,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        // Construit la liste complète des messages avec system prompt
         var messages = BuildMessages(profile, history, rag, web);
 
         var payload = new
         {
-            model   = profile.ModelId,
+            model    = profile.ModelId,
             messages = messages.Select(m => new { role = m.Role, content = m.Content }),
-            stream  = true,
-            options = new
+            stream   = true,
+            options  = new
             {
                 num_ctx     = profile.ContextTokens,
                 temperature = 0.7f
             }
         };
 
-        using var response = await _http.PostStreamAsync("/api/chat", payload, ct);
+        HttpResponseMessage? response = null;
+        string? connectionError = null;
 
-        var inThinkBlock = false;
-
-        await foreach (var chunk in OllamaHttpClient.ReadNdJsonAsync<OllamaChatChunk>(response, ct))
+        try
         {
-            var content = chunk.Message?.Content;
-            if (string.IsNullOrEmpty(content)) continue;
+            response = await _http.PostStreamAsync("/api/chat", payload, ct);
+        }
+        catch (Exception ex)
+        {
+            connectionError = ex.Message;
+        }
 
-            // Détection du bloc thinking (<think>...</think>)
-            if (profile.ThinkingEnabled)
+        if (connectionError is not null)
+        {
+            yield return new StreamToken(
+                $"⚠️ Connexion échouée : {connectionError}", TokenType.Content);
+            yield break;
+        }
+
+        using (response!)
+        {
+            var inThinkBlock = false;
+
+            await foreach (var chunk in OllamaHttpClient.ReadNdJsonAsync<OllamaChatChunk>(response, ct))
             {
-                if (content.Contains("<think>"))
+                var content = chunk.Message?.Content;
+                if (string.IsNullOrEmpty(content))
                 {
-                    inThinkBlock = true;
-                    yield return new StreamToken(content, TokenType.ThinkingStart);
+                    if (chunk.Done) yield break;
                     continue;
                 }
-                if (content.Contains("</think>"))
+
+                if (profile.ThinkingEnabled)
                 {
-                    inThinkBlock = false;
-                    yield return new StreamToken(content, TokenType.ThinkingEnd);
-                    continue;
+                    if (content.Contains("<think>"))
+                    {
+                        inThinkBlock = true;
+                        yield return new StreamToken(content, TokenType.ThinkingStart);
+                        continue;
+                    }
+                    if (content.Contains("</think>"))
+                    {
+                        inThinkBlock = false;
+                        yield return new StreamToken(content, TokenType.ThinkingEnd);
+                        continue;
+                    }
+                    if (inThinkBlock)
+                    {
+                        yield return new StreamToken(content, TokenType.Thinking);
+                        continue;
+                    }
                 }
-                if (inThinkBlock)
-                {
-                    yield return new StreamToken(content, TokenType.Thinking);
-                    continue;
-                }
+
+                yield return new StreamToken(content, TokenType.Content);
+
+                if (chunk.Done) yield break;
             }
-
-            yield return new StreamToken(content, TokenType.Content);
-
-            // Fin du stream
-            if (chunk.Done) yield break;
         }
     }
 
-    /// <summary>
-    /// Génère un résumé glissant de la conversation via qwen3-8b-ft (router).
-    /// Appelé automatiquement tous les 20 messages par le ChatViewModel.
-    /// </summary>
+    // ── Résumé glissant ────────────────────────────────────────────────
+
     public async Task<string> SummarizeAsync(
         IReadOnlyList<Message> history,
         CancellationToken ct = default)
     {
         var payload = new
         {
-            model  = "qwen3-8b-ft",
+            model    = _config.Models.Router,
             messages = new[]
             {
                 new { role = "system", content = """
@@ -112,67 +133,76 @@ public class OllamaService
             options = new { num_ctx = 8192 }
         };
 
-        using var response = await _http.PostStreamAsync("/api/chat", payload, ct);
-
-        var sb = new System.Text.StringBuilder();
-        await foreach (var chunk in OllamaHttpClient.ReadNdJsonAsync<OllamaChatChunk>(response, ct))
+        try
         {
-            if (chunk.Message?.Content is { } text)
-                sb.Append(text);
-            if (chunk.Done) break;
+            using var response = await _http.PostStreamAsync("/api/chat", payload, ct);
+            var sb = new System.Text.StringBuilder();
+            await foreach (var chunk in OllamaHttpClient.ReadNdJsonAsync<OllamaChatChunk>(response, ct))
+            {
+                if (chunk.Message?.Content is { } text) sb.Append(text);
+                if (chunk.Done) break;
+            }
+            return sb.ToString();
         }
-
-        return sb.ToString();
+        catch
+        {
+            return string.Empty;
+        }
     }
 
     // ── Helpers ────────────────────────────────────────────────────────
 
-    private static List<Message> BuildMessages(
+    private List<Message> BuildMessages(
         IProfile profile,
         IReadOnlyList<Message> history,
         RagContext? rag,
         WebContext? web)
     {
+        var datePrefix =
+            $"Date et heure actuelles : " +
+            $"{DateTime.Now.ToString("dddd d MMMM yyyy", new System.Globalization.CultureInfo("fr-FR"))}" +
+            $", {DateTime.Now:HH:mm}.\n\n";
+
+        var formatDirective = BuildFormatDirective();
+
         var messages = new List<Message>
         {
-            Message.System(profile.BuildSystemPrompt(rag, web))
+            Message.System(datePrefix + formatDirective + profile.BuildSystemPrompt(rag, web))
         };
 
-        // Compression : si > 20 messages, on garde le résumé + les 10 derniers
         if (history.Count > 20)
-        {
-            var recent = history.TakeLast(10).ToList();
-            messages.AddRange(recent);
-        }
+            messages.AddRange(history.TakeLast(10));
         else
-        {
             messages.AddRange(history);
-        }
 
         return messages;
     }
+
+    private string BuildFormatDirective()
+    {
+        var emojiInstruction = _config.System.EmojiDensity switch
+        {
+            "none"     => "N'utilise aucun emoji dans tes réponses.",
+            "subtle"   => "Utilise des emojis avec parcimonie : 1 emoji par titre de section maximum, jamais dans les phrases.",
+            "moderate" => "Utilise des emojis de façon modérée sur les titres et points clés, comme ChatGPT.",
+            "free"     => "Tu peux utiliser des emojis librement selon le contexte.",
+            _          => "Utilise des emojis avec parcimonie."
+        };
+
+        return $"""
+            ## Instructions de formatage (obligatoire)
+            - Structure tes réponses avec des titres Markdown : # pour titre principal, ## pour sections, ### pour sous-sections.
+            - Ne commence JAMAIS un titre par ** — utilise toujours # ## ### à la place.
+            - Réserve **texte** uniquement pour mettre en gras 1 à 4 mots importants dans une phrase.
+            - Utilise - ou 1. 2. 3. pour les listes.
+            - Pour tout code, utilise toujours ```langage ... ``` avec le nom du langage (csharp, python, shader, json...).
+            - {emojiInstruction}
+
+            """;
+    }
 }
 
-// ── DTOs internes ──────────────────────────────────────────────────────
+// ── DTOs ───────────────────────────────────────────────────────────────
 
-/// <summary>Token streamé avec son type (contenu normal vs thinking).</summary>
-public record StreamToken(string Content, TokenType Type);
-
-public enum TokenType
-{
-    Content,       // texte normal de la réponse
-    Thinking,      // contenu du bloc <think>
-    ThinkingStart, // ouverture <think>
-    ThinkingEnd    // fermeture </think>
-}
-
-/// <summary>Chunk NDJSON retourné par /api/chat en mode streaming.</summary>
-internal record OllamaChatChunk(
-    OllamaChatMessage? Message,
-    bool Done
-);
-
-internal record OllamaChatMessage(
-    string Role,
-    string Content
-);
+internal record OllamaChatChunk(OllamaChatMessage? Message, bool Done);
+internal record OllamaChatMessage(string Role, string Content);

@@ -23,13 +23,9 @@ public class OllamaHttpClient
     public OllamaHttpClient(ConfigService config)
     {
         _config = config;
-        _http = BuildClient();
+        _http   = BuildClient();
     }
 
-    /// <summary>
-    /// Recrée le HttpClient avec la nouvelle URL.
-    /// À appeler après un changement de profil réseau dans les paramètres.
-    /// </summary>
     public void Refresh()
     {
         _http.Dispose();
@@ -39,7 +35,7 @@ public class OllamaHttpClient
     private HttpClient BuildClient() => new()
     {
         BaseAddress = new Uri(_config.OllamaUrl),
-        Timeout = TimeSpan.FromMinutes(10)
+        Timeout     = TimeSpan.FromMinutes(10)
     };
 
     // ── Requêtes ───────────────────────────────────────────────────────
@@ -50,7 +46,7 @@ public class OllamaHttpClient
         object payload,
         CancellationToken ct = default)
     {
-        var json = JsonSerializer.Serialize(payload);
+        var json    = JsonSerializer.Serialize(payload);
         var content = new StringContent(json, Encoding.UTF8, "application/json");
 
         var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
@@ -67,10 +63,7 @@ public class OllamaHttpClient
         return response;
     }
 
-    /// <summary>
-    /// POST simple sans streaming — pour ModelManager (keep_alive).
-    /// Retourne default silencieusement si le serveur est inaccessible.
-    /// </summary>
+    /// <summary>POST simple sans streaming — silencieux si inaccessible.</summary>
     public async Task<T?> PostAsync<T>(
         string endpoint,
         object payload,
@@ -78,7 +71,7 @@ public class OllamaHttpClient
     {
         try
         {
-            var json = JsonSerializer.Serialize(payload);
+            var json    = JsonSerializer.Serialize(payload);
             var content = new StringContent(json, Encoding.UTF8, "application/json");
 
             var response = await _http.PostAsync(endpoint, content, ct);
@@ -102,30 +95,59 @@ public class OllamaHttpClient
     }
 
     /// <summary>
-    /// Lit un stream NDJSON ligne par ligne et désérialise chaque chunk.
+    /// Lit un stream NDJSON caractère par caractère et yield chaque chunk dès réception.
+    /// Lecture char par char au lieu de ReadLineAsync pour éviter le buffering .NET 8
+    /// qui retardait l'affichage des tokens en WPF.
     /// </summary>
     public static async IAsyncEnumerable<T> ReadNdJsonAsync<T>(
-        HttpResponseMessage response,
-        [EnumeratorCancellation] CancellationToken ct = default)
+     HttpResponseMessage response,
+     [EnumeratorCancellation] CancellationToken ct = default)
     {
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
-        using var reader = new System.IO.StreamReader(stream, Encoding.UTF8);
+        var decoder = Encoding.UTF8.GetDecoder();
+        var byteBuffer = new byte[256];
+        var charBuffer = new char[256];
+        var lineBuffer = new StringBuilder();
 
-        while (!reader.EndOfStream && !ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)
         {
-            var line = await reader.ReadLineAsync(ct);
-            if (string.IsNullOrWhiteSpace(line)) continue;
+            var bytesRead = await stream.ReadAsync(byteBuffer, 0, byteBuffer.Length, ct);
+            if (bytesRead == 0) break;
 
-            T? chunk;
-            try
-            {
-                chunk = JsonSerializer.Deserialize<T>(line, JsonOptions);
-            }
-            catch (JsonException)
-            {
-                continue;
-            }
+            var charsDecoded = decoder.GetChars(byteBuffer, 0, bytesRead, charBuffer, 0);
 
+            for (int i = 0; i < charsDecoded; i++)
+            {
+                var c = charBuffer[i];
+
+                if (c == '\n')
+                {
+                    var line = lineBuffer.ToString().Trim();
+                    lineBuffer.Clear();
+
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    T? chunk = default;
+                    try { chunk = JsonSerializer.Deserialize<T>(line, JsonOptions); }
+                    catch { }
+
+                    if (chunk is not null)
+                        yield return chunk;
+                }
+                else
+                {
+                    lineBuffer.Append(c);
+                }
+            }
+        }
+
+        // Dernier chunk sans \n final
+        if (lineBuffer.Length > 0)
+        {
+            var line = lineBuffer.ToString().Trim();
+            T? chunk = default;
+            try { chunk = JsonSerializer.Deserialize<T>(line, JsonOptions); }
+            catch { }
             if (chunk is not null)
                 yield return chunk;
         }

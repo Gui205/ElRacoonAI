@@ -12,6 +12,7 @@ public partial class SettingsViewModel : ObservableObject
 {
     private readonly ConfigService _config;
     private readonly OllamaHttpClient _ollamaHttp;
+    private readonly ConnectionStatusService _status;
 
     // ── Réseau ─────────────────────────────────────────────────────────
 
@@ -55,10 +56,11 @@ public partial class SettingsViewModel : ObservableObject
 
     // ── Constructeur ───────────────────────────────────────────────────
 
-    public SettingsViewModel(ConfigService config, OllamaHttpClient ollamaHttp)
+    public SettingsViewModel(ConfigService config,OllamaHttpClient ollamaHttp,ConnectionStatusService status)
     {
         _config = config;
         _ollamaHttp = ollamaHttp;
+        _status = status;
         LoadFromConfig();
     }
 

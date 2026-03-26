@@ -3,10 +3,6 @@ using System.Text.Json;
 
 namespace ElRacoonAI.Services;
 
-/// <summary>
-/// Gère la configuration persistée dans appsettings.json
-/// situé à côté de l'exe. Rechargeable à chaud sans redémarrage.
-/// </summary>
 public class ConfigService
 {
     private static readonly string ConfigPath = Path.Combine(
@@ -25,18 +21,15 @@ public class ConfigService
         _config = Load();
     }
 
-    // ── Accesseurs rapides ─────────────────────────────────────────────
-
-    public string OllamaUrl    => _config.OllamaUrl;
-    public string QdrantUrl    => _config.QdrantUrl;
-    public string SearxngUrl   => _config.SearxngUrl;
+    public string OllamaUrl     => _config.OllamaUrl;
+    public string QdrantUrl     => _config.QdrantUrl;
+    public string SearxngUrl    => _config.SearxngUrl;
     public string ActiveNetwork => _config.ActiveNetwork;
-    public AppConfig Config    => _config;
-
-    /// <summary>Raccourci vers la config des modèles.</summary>
-    public ModelConfig Models => _config.Models;
-
-    // ── Mise à jour ────────────────────────────────────────────────────
+    public AppConfig Config     => _config;
+    public ModelConfig Models   => _config.Models;
+    public RagConfig Rag        => _config.Rag;
+    public WebConfig Web        => _config.Web;
+    public SystemConfig System  => _config.System;
 
     public void SetActiveNetwork(string profile)
     {
@@ -51,8 +44,6 @@ public class ConfigService
         Save();
     }
 
-    // ── Persistance ────────────────────────────────────────────────────
-
     private AppConfig Load()
     {
         if (!File.Exists(ConfigPath))
@@ -64,9 +55,25 @@ public class ConfigService
 
         try
         {
-            var json = File.ReadAllText(ConfigPath);
-            return JsonSerializer.Deserialize<AppConfig>(json, JsonOptions)
-                   ?? AppConfig.Defaults();
+            var json   = File.ReadAllText(ConfigPath);
+            var config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions)
+                         ?? AppConfig.Defaults();
+
+            // Migrations
+            if (config.Models is null)
+                config = config with { Models = ModelConfig.Defaults() };
+            if (config.Rag is null)
+                config = config with { Rag = RagConfig.Defaults() };
+            if (config.Web is null)
+                config = config with { Web = WebConfig.Defaults() };
+            if (config.System is null)
+                config = config with { System = SystemConfig.Defaults() };
+            // Migration : si TriggerKeywords absent dans l'ancien JSON
+            if (config.Web.TriggerKeywords is null || config.Web.TriggerKeywords.Count == 0)
+                config = config with { Web = config.Web with
+                    { TriggerKeywords = WebConfig.DefaultTriggerKeywords() } };
+
+            return config;
         }
         catch
         {
@@ -94,7 +101,7 @@ public class ConfigService
     }
 }
 
-// ── Modèle de configuration ────────────────────────────────────────────
+// ── AppConfig ──────────────────────────────────────────────────────────
 
 public record AppConfig(
     string ActiveNetwork,
@@ -108,6 +115,9 @@ public record AppConfig(
     string TailscaleQdrantUrl,
     string TailscaleSearxngUrl,
     ModelConfig Models,
+    RagConfig Rag,
+    WebConfig Web,
+    SystemConfig System,
     Dictionary<string, IReadOnlyList<string>>? ModelOverrides = null
 )
 {
@@ -123,35 +133,23 @@ public record AppConfig(
         TailscaleQdrantUrl:   "http://100.x.x.x:6333",
         TailscaleSearxngUrl:  "http://100.x.x.x:8080",
         Models:               ModelConfig.Defaults(),
+        Rag:                  RagConfig.Defaults(),
+        Web:                  WebConfig.Defaults(),
+        System:               SystemConfig.Defaults(),
         ModelOverrides:       null
     );
 }
 
-/// <summary>
-/// Noms exacts des modèles tels qu'ils apparaissent dans Ollama.
-/// À modifier directement dans appsettings.json selon ton installation.
-/// </summary>
+// ── ModelConfig ────────────────────────────────────────────────────────
+
 public record ModelConfig(
-    /// <summary>Modèle router + Discussion (HOT permanent)</summary>
     string Router,
-
-    /// <summary>Modèle embeddings RAG (HOT permanent)</summary>
     string Embedding,
-
-    /// <summary>Modèle Game Concept (chargé à la demande)</summary>
     string GameConcept,
-
-    /// <summary>Modèle Fast Coding (chargé à la demande)</summary>
     string FastCoding,
-
-    /// <summary>Modèle The Big One (chargé à la demande)</summary>
     string BigOne
 )
 {
-    /// <summary>
-    /// Valeurs par défaut — à adapter selon tes noms Ollama exacts.
-    /// Ex: "qwen3:8b", "qwen3:8b-ft", "my-custom-model:latest"
-    /// </summary>
     public static ModelConfig Defaults() => new(
         Router:      "qwen3:8b",
         Embedding:   "qwen3:embedding",
@@ -159,4 +157,119 @@ public record ModelConfig(
         FastCoding:  "qwen3:14b",
         BigOne:      "qwen3:30b"
     );
+}
+
+// ── RagConfig ──────────────────────────────────────────────────────────
+
+public record RagConfig(
+    int EmbeddingDimension,
+    int TopK,
+    float ScoreThreshold,
+    IReadOnlyList<string> AvailableCollections,
+    int MinMessagesBeforeSave,
+    int SaveEveryNMessages
+)
+{
+    public static RagConfig Defaults() => new(
+        EmbeddingDimension:    2560,
+        TopK:                  5,
+        ScoreThreshold:        0.65f,
+        AvailableCollections:
+        [
+            "unity_knowledge",
+            "unreal_knowledge",
+            "conversations",
+            "documents",
+            "web_cache",
+            "game_design",
+            "stargate"
+        ],
+        MinMessagesBeforeSave: 5,
+        SaveEveryNMessages:    5
+    );
+}
+
+// ── SystemConfig ───────────────────────────────────────────────────────
+
+/// <summary>
+/// Configuration du comportement général du système.
+/// </summary>
+public record SystemConfig(
+    /// <summary>
+    /// Densité d'emojis dans les réponses AI.
+    /// "none"     = aucun emoji
+    /// "subtle"   = 1-2 emojis par section (défaut)
+    /// "moderate" = comme ChatGPT / Open-WebUI
+    /// "free"     = le modèle décide librement
+    /// </summary>
+    string EmojiDensity
+)
+{
+    public static SystemConfig Defaults() => new(
+        EmojiDensity: "subtle"
+    );
+}
+
+public record WebConfig(
+    /// <summary>Nombre de résultats SearXNG retournés</summary>
+    int MaxResults,
+
+    /// <summary>Nombre de pages SearXNG à parcourir</summary>
+    int MaxPages,
+
+    /// <summary>
+    /// Seuil en caractères au-delà duquel les résultats sont résumés.
+    /// 500 = favorise l'injection brute (plus fidèle).
+    /// </summary>
+    int SummarizeThreshold,
+
+    /// <summary>Langue de recherche SearXNG</summary>
+    string Language,
+
+    /// <summary>Cache TTL en minutes</summary>
+    int CacheTtlMinutes,
+
+    /// <summary>
+    /// Mots-clés déclencheurs pour le mode "Internet mots-clés".
+    /// Modifiables directement dans appsettings.json sans recompilation.
+    /// La détection est insensible à la casse.
+    /// </summary>
+    IReadOnlyList<string> TriggerKeywords
+)
+{
+    public static WebConfig Defaults() => new(
+        MaxResults:         5,
+        MaxPages:           1,
+        SummarizeThreshold: 500,
+        Language:           "fr",
+        CacheTtlMinutes:    120,
+        TriggerKeywords:    DefaultTriggerKeywords()
+    );
+
+    public static IReadOnlyList<string> DefaultTriggerKeywords() =>
+    [
+        "cherche sur internet",
+        "recherche sur internet",
+        "à l'aide d'internet",
+        "a l'aide d'internet",
+        "sur le web",
+        "sur internet",
+        "cherche sur le net",
+        "sur le net",
+        "en ligne",
+        "actualité",
+        "actualités",
+        "dernières nouvelles",
+        "derniers news",
+        "récemment",
+        "dernièrement",
+        "cette semaine",
+        "news",
+        "recherche web",
+        "trouve sur internet",
+        "vérifie sur internet",
+        "vérifie en ligne",
+        "infos récentes",
+        "derniers articles"
+    ];
 }

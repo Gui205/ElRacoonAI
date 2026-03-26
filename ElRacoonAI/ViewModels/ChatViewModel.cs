@@ -10,9 +10,11 @@ namespace ElRacoonAI.ViewModels;
 
 public partial class ChatViewModel : ObservableObject
 {
-    private readonly OllamaService _ollama;
-    private readonly ModelManager _modelManager;
+    private readonly OllamaService      _ollama;
+    private readonly ModelManager       _modelManager;
     private readonly ConversationService _convService;
+    private readonly RagService         _ragService;
+    private readonly WebSearchService   _webSearch;
 
     // ── Profils ────────────────────────────────────────────────────────
 
@@ -55,16 +57,46 @@ public partial class ChatViewModel : ObservableObject
 
     public bool HasQuotedFragment => !string.IsNullOrEmpty(QuotedFragment);
 
+    // ── Toggles RAG & Web ──────────────────────────────────────────────
+
+    [ObservableProperty] private bool _ragEnabled     = true;
+    [ObservableProperty] private bool _saveRagEnabled = true;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(WebStatusText))]
+    private bool _webForcedEnabled;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(WebStatusText))]
+    private bool _webTriggerEnabled;
+
+    partial void OnWebForcedEnabledChanged(bool value)
+    {
+        if (value && WebTriggerEnabled) WebTriggerEnabled = false;
+        OnPropertyChanged(nameof(WebStatusText));
+    }
+
+    partial void OnWebTriggerEnabledChanged(bool value)
+    {
+        if (value && WebForcedEnabled) WebForcedEnabled = false;
+        OnPropertyChanged(nameof(WebStatusText));
+    }
+
+    public string WebStatusText => WebForcedEnabled
+        ? "Web : RAG + Internet (forcé)"
+        : WebTriggerEnabled
+            ? "Web : Internet sur mots-clés"
+            : "Web : off";
+
     // ── État ───────────────────────────────────────────────────────────
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(SendCommand))]
     private bool _isStreaming;
 
-    [ObservableProperty] private bool _ragEnabled = true;
-    [ObservableProperty] private int _webSearchCount;
-    [ObservableProperty] private bool _saveRagEnabled = true;
-    [ObservableProperty] private int _tokensUsed;
+    [ObservableProperty] private bool _isSearchingRag;
+    [ObservableProperty] private bool _isSearchingWeb;
+    [ObservableProperty] private int  _tokensUsed;
 
     private CancellationTokenSource? _cts;
 
@@ -74,13 +106,16 @@ public partial class ChatViewModel : ObservableObject
         OllamaService ollama,
         ModelManager modelManager,
         ConversationService convService,
+        RagService ragService,
+        WebSearchService webSearch,
         ModelConfig modelConfig)
     {
         _ollama       = ollama;
         _modelManager = modelManager;
         _convService  = convService;
+        _ragService   = ragService;
+        _webSearch    = webSearch;
 
-        // Profils initialisés avec les noms de modèles depuis la config
         Profiles =
         [
             new GameConceptProfile(modelConfig),
@@ -131,6 +166,16 @@ public partial class ChatViewModel : ObservableObject
             _history.Add(msg);
             var vm = new MessageViewModel(msg.Role);
             vm.Content = msg.Content;
+
+            // Restaure les métadonnées pour les exports
+            vm.ProfileName       = conv.ProfileName;
+            vm.ModelId           = conv.ProfileName;
+            vm.ConversationTitle = conv.Title;
+
+            // Re-détecte le contenu pour restaurer les boutons d'export
+            if (msg.Role == "assistant")
+                vm.RunDetection();
+
             Messages.Add(vm);
         }
 
@@ -152,7 +197,7 @@ public partial class ChatViewModel : ObservableObject
         ConversationList.UpsertConversation(_currentConversation);
     }
 
-    // ── Citation style Discord ─────────────────────────────────────────
+    // ── Citation ───────────────────────────────────────────────────────
 
     [RelayCommand]
     private void QuoteFragment(string fragment)
@@ -183,6 +228,9 @@ public partial class ChatViewModel : ObservableObject
         _history.Add(Message.User(fullContent));
 
         var aiMsg = MessageViewModel.ForStreaming();
+        aiMsg.ProfileName       = ActiveProfile.Name;
+        aiMsg.ModelId           = ActiveProfile.ModelId;
+        aiMsg.ConversationTitle = CurrentConversationTitle;
         Messages.Add(aiMsg);
 
         _cts        = new CancellationTokenSource();
@@ -190,8 +238,50 @@ public partial class ChatViewModel : ObservableObject
 
         try
         {
+            RagContext? ragContext = null;
+            WebContext? webContext = null;
+
+            if (WebForcedEnabled)
+            {
+                // Mode forcé : RAG + Web simultanément
+                IsSearchingRag = true;
+                ragContext = await _ragService.SearchAsync(
+                    userText, ActiveProfile.DefaultRagCollections, _cts.Token);
+                IsSearchingRag = false;
+
+                IsSearchingWeb = true;
+                webContext = await _webSearch.SearchAsync(userText, _cts.Token);
+                IsSearchingWeb = false;
+
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Forcé] RAG:{ragContext?.Chunks.Count ?? 0} " +
+                    $"Web:{webContext?.Results.Count ?? 0}");
+            }
+            else if (WebTriggerEnabled && _webSearch.ContainsTrigger(userText))
+            {
+                // Mode trigger : Web uniquement (sans RAG)
+                IsSearchingWeb = true;
+                webContext = await _webSearch.SearchAsync(userText, _cts.Token);
+                IsSearchingWeb = false;
+
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Trigger] Web:{webContext?.Results.Count ?? 0}");
+            }
+            else if (RagEnabled)
+            {
+                // Mode normal : RAG uniquement
+                IsSearchingRag = true;
+                ragContext = await _ragService.SearchAsync(
+                    userText, ActiveProfile.DefaultRagCollections, _cts.Token);
+                IsSearchingRag = false;
+
+                System.Diagnostics.Debug.WriteLine(
+                    $"[RAG] {ragContext?.Chunks.Count ?? 0} chunks");
+            }
+
+            // Stream
             await foreach (var token in _ollama.StreamAsync(
-                ActiveProfile, _history, ct: _cts.Token))
+                ActiveProfile, _history, ragContext, webContext, _cts.Token))
             {
                 switch (token.Type)
                 {
@@ -203,7 +293,22 @@ public partial class ChatViewModel : ObservableObject
             aiMsg.FinalizeStreaming();
             _history.Add(Message.Assistant(aiMsg.Content));
 
+            // Met à jour le titre de la conv dans le aiMsg après génération
+            aiMsg.ConversationTitle = CurrentConversationTitle;
+
             await SaveCurrentConversationAsync(userText);
+
+            if (SaveRagEnabled && _currentConversation is not null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await _ragService.SaveExchangeAsync(
+                        _currentConversation.Id,
+                        userText, aiMsg.Content,
+                        ActiveProfile.Name,
+                        CancellationToken.None);
+                });
+            }
 
             if (_history.Count % 20 == 0)
                 await CompressHistoryAsync();
@@ -218,7 +323,9 @@ public partial class ChatViewModel : ObservableObject
         }
         finally
         {
-            IsStreaming = false;
+            IsSearchingRag = false;
+            IsSearchingWeb = false;
+            IsStreaming    = false;
             _cts?.Dispose();
             _cts = null;
         }
@@ -226,6 +333,44 @@ public partial class ChatViewModel : ObservableObject
 
     [RelayCommand]
     private void CancelStream() => _cts?.Cancel();
+
+    // ── Export conversation complète ───────────────────────────────────
+
+    /// <summary>Sauvegarde la conversation complète en .md</summary>
+    [RelayCommand]
+    private void SaveConversationMarkdown()
+    {
+        if (_currentConversation is null) return;
+        App.MarkdownExport.ExportConversation(
+            messages:          _currentConversation.Messages,
+            conversationTitle: CurrentConversationTitle,
+            profileName:       ActiveProfile.Name,
+            modelId:           ActiveProfile.ModelId);
+    }
+
+    /// <summary>Exporte la conversation complète en PDF</summary>
+    [RelayCommand]
+    private void ExportConversationPdf()
+    {
+        if (_currentConversation is null) return;
+
+        // Construit un Markdown de toute la conversation
+        var sb = new System.Text.StringBuilder();
+        foreach (var msg in _currentConversation.Messages
+            .Where(m => m.Role != "system"))
+        {
+            if (msg.Role == "user")
+                sb.AppendLine($"---\n\n**👤 Utilisateur**\n\n{msg.Content}\n");
+            else
+                sb.AppendLine($"**🤖 Assistant**\n\n{msg.Content}\n");
+        }
+
+        App.PdfExport.ExportResponse(
+            content:     sb.ToString(),
+            title:       CurrentConversationTitle,
+            profileName: ActiveProfile.Name,
+            modelId:     ActiveProfile.ModelId);
+    }
 
     // ── Sauvegarde automatique ─────────────────────────────────────────
 
@@ -242,6 +387,11 @@ public partial class ChatViewModel : ObservableObject
             var title = await GenerateTitleAsync(firstUserMessage);
             _currentConversation.Title = title;
             CurrentConversationTitle   = title;
+
+            // Met à jour le titre dans le dernier message AI
+            if (Messages.LastOrDefault(m => !m.IsUser) is { } lastAi)
+                lastAi.ConversationTitle = title;
+
             OnPropertyChanged(nameof(HasActiveConversation));
         }
         else
@@ -264,7 +414,7 @@ public partial class ChatViewModel : ObservableObject
                 messages = new[]
                 {
                     new { role = "system", content =
-                        "Génère un titre très court (3-5 mots max) en français pour cette conversation. " +
+                        "Génère un titre très court (3-5 mots max) en français. " +
                         "Réponds UNIQUEMENT avec le titre, sans guillemets ni ponctuation." },
                     new { role = "user", content = firstMessage }
                 },
@@ -283,16 +433,11 @@ public partial class ChatViewModel : ObservableObject
             var title = sb.ToString().Trim();
             return string.IsNullOrEmpty(title) ? FallbackTitle(firstMessage) : title;
         }
-        catch
-        {
-            return FallbackTitle(firstMessage);
-        }
+        catch { return FallbackTitle(firstMessage); }
     }
 
-    private static string FallbackTitle(string firstMessage) =>
-        firstMessage.Length > 40
-            ? firstMessage[..40].Trim() + "…"
-            : firstMessage.Trim();
+    private static string FallbackTitle(string msg) =>
+        msg.Length > 40 ? msg[..40].Trim() + "…" : msg.Trim();
 
     // ── Menu clic droit profil ─────────────────────────────────────────
 
@@ -307,9 +452,10 @@ public partial class ChatViewModel : ObservableObject
 
     [RelayCommand]
     private async Task ToggleModelOverrideAsync(ToggleModelOverrideArgs args) =>
-        await _modelManager.ToggleModelOverrideAsync(args.Profile, args.ModelId, args.ForceHot);
+        await _modelManager.ToggleModelOverrideAsync(
+            args.Profile, args.ModelId, args.ForceHot);
 
-    // ── Helpers privés ─────────────────────────────────────────────────
+    // ── Helpers ────────────────────────────────────────────────────────
 
     private string BuildMessageContent(string userText) =>
         string.IsNullOrEmpty(QuotedFragment)
@@ -325,6 +471,17 @@ public partial class ChatViewModel : ObservableObject
             _history.Clear();
             _history.Add(Message.System($"## Résumé\n{summary}"));
             _history.AddRange(recent);
+
+            if (SaveRagEnabled && _currentConversation is not null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await _ragService.SaveSummaryAsync(
+                        _currentConversation.Id,
+                        summary, ActiveProfile.Name,
+                        CancellationToken.None);
+                });
+            }
         }
         catch { }
     }

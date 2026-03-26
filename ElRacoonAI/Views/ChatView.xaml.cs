@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using ElRacoonAI.Services;
 using ElRacoonAI.ViewModels;
 
 namespace ElRacoonAI.Views;
@@ -20,23 +22,93 @@ public partial class ChatView : UserControl
         };
     }
 
-    // ── Sélection de texte → Citer ────────────────────────────────────
+    // ── Sélection de texte → Popup flottant ──────────────────────────
+
+    // Stocke le dernier texte sélectionné et le VM associé
+    private string _pendingSelectedText = string.Empty;
 
     private void MessageTextBox_SelectionChanged(object sender, RoutedEventArgs e)
     {
         if (sender is not TextBox tb) return;
         if (tb.Tag is not MessageViewModel msgVm) return;
-        msgVm.SelectedText = tb.SelectedText;
+
+        var text = tb.SelectedText.Trim();
+        msgVm.SelectedText = text;
+
+        if (!string.IsNullOrWhiteSpace(text))
+        {
+            _pendingSelectedText = text;
+            // Positionne le popup à la position actuelle de la souris
+            var mousePos = System.Windows.Input.Mouse.GetPosition(
+                Application.Current.MainWindow);
+            ShowReplyPopup(mousePos);
+        }
+        else
+        {
+            ReplyPopup.IsOpen = false;
+        }
     }
 
-    private void QuoteSelection_Click(object sender, RoutedEventArgs e)
+    private void MarkdownViewer_TextSelected(object sender, TextSelectedEventArgs e)
     {
-        if (sender is not Button btn) return;
-        if (btn.Tag is not MessageViewModel msgVm) return;
-        if (string.IsNullOrWhiteSpace(msgVm.SelectedText)) return;
+        if (sender is not MarkdownViewer viewer) return;
+        if (viewer.Tag is not MessageViewModel msgVm) return;
 
-        Vm.QuoteFragmentCommand.Execute(msgVm.SelectedText);
-        InputTextBox.Focus();
+        // Nettoie le texte des artefacts de FlowDocument
+        var cleanText = CleanFlowDocumentText(e.SelectedText);
+        msgVm.SelectedText = cleanText;
+
+        if (!string.IsNullOrWhiteSpace(cleanText))
+        {
+            _pendingSelectedText = cleanText;
+            ShowReplyPopup(e.MousePosition);
+        }
+        else
+        {
+            ReplyPopup.IsOpen = false;
+        }
+    }
+
+    private void ShowReplyPopup(System.Windows.Point mousePos)
+    {
+        // Positionne légèrement au-dessus de la souris
+        ReplyPopup.HorizontalOffset = mousePos.X - 10;
+        ReplyPopup.VerticalOffset   = mousePos.Y - 40;
+        ReplyPopup.IsOpen           = true;
+    }
+
+    private void ReplyPopupButton_Click(object sender, RoutedEventArgs e)
+    {
+        ReplyPopup.IsOpen = false;
+
+        if (!string.IsNullOrWhiteSpace(_pendingSelectedText))
+        {
+            Vm.QuoteFragmentCommand.Execute(_pendingSelectedText);
+            _pendingSelectedText = string.Empty;
+            InputTextBox.Focus();
+        }
+    }
+
+    /// <summary>
+    /// Nettoie le texte extrait du FlowDocument — retire les caractères
+    /// parasites introduits par la sérialisation WPF.
+    /// </summary>
+    private static string CleanFlowDocumentText(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+
+        // Retire les caractères de séparation Unicode introduits par FlowDocument
+        var clean = text
+            .Replace("\r\n", " ")
+            .Replace("\r", " ")
+            .Replace("\n", " ");
+
+        // Normalise les espaces multiples
+        clean = System.Text.RegularExpressions.Regex
+            .Replace(clean, @"\s{2,}", " ")
+            .Trim();
+
+        return clean;
     }
 
     // ── Thinking toggle ───────────────────────────────────────────────
@@ -46,6 +118,46 @@ public partial class ChatView : UserControl
         if (sender is not Button btn) return;
         if (btn.Tag is not MessageViewModel msgVm) return;
         msgVm.IsThinkingExpanded = !msgVm.IsThinkingExpanded;
+    }
+
+    // ── Export : sauvegarde d'un bloc de code ─────────────────────────
+
+    private void SaveCodeBlock_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn) return;
+        if (btn.Tag is not CodeBlock block) return;
+
+        // Remonte l'arbre visuel pour trouver le MessageViewModel
+        var msgVm = FindMessageViewModel(btn);
+        if (msgVm is not null)
+            msgVm.SaveCodeBlockCommand.Execute(block);
+        else
+        {
+            // Fallback direct si le VM n'est pas trouvé
+            App.FileExport.SaveFile(
+                content:       block.Code,
+                suggestedName: block.Language,
+                extension:     block.Extension,
+                filter: ContentDetectorService.FileFilters
+                    .TryGetValue(block.Extension, out var f) ? f : null);
+        }
+    }
+
+    /// <summary>
+    /// Remonte l'arbre visuel depuis un élément jusqu'à trouver
+    /// un DataContext de type MessageViewModel.
+    /// </summary>
+    private static MessageViewModel? FindMessageViewModel(DependencyObject element)
+    {
+        var current = VisualTreeHelper.GetParent(element);
+        while (current is not null)
+        {
+            if (current is FrameworkElement fe &&
+                fe.DataContext is MessageViewModel vm)
+                return vm;
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return null;
     }
 
     // ── Envoi avec Entrée ─────────────────────────────────────────────
@@ -69,16 +181,12 @@ public partial class ChatView : UserControl
         Vm.ConversationList.SelectConversationCommand.Execute(item);
     }
 
-    // ── Conversations — clic droit Renommer ──────────────────────────
-
     private void ConvRename_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem mi) return;
         if (mi.Tag is not ConversationItemViewModel item) return;
         Vm.ConversationList.StartRenameCommand.Execute(item);
     }
-
-    // ── Conversations — clic droit Supprimer ─────────────────────────
 
     private void ConvDelete_Click(object sender, RoutedEventArgs e)
     {
@@ -92,8 +200,6 @@ public partial class ChatView : UserControl
         if (result == MessageBoxResult.Yes)
             Vm.ConversationList.DeleteConversationCommand.Execute(item);
     }
-
-    // ── Conversations — validation renommage inline ───────────────────
 
     private void ConvRenameBox_KeyDown(object sender, KeyEventArgs e)
     {
@@ -112,13 +218,12 @@ public partial class ChatView : UserControl
         }
     }
 
-    // ── Renommer via bouton dans la topbar ────────────────────────────
+    // ── Renommer via bouton topbar ────────────────────────────────────
 
     private void RenameConversation_Click(object sender, RoutedEventArgs e)
     {
         var current = Vm.ConversationList.ActiveConversation;
         if (current is null) return;
-
         Vm.ConversationList.StartRenameCommand.Execute(current);
     }
 
@@ -144,7 +249,9 @@ public partial class ChatView : UserControl
         {
             var menuItem = new MenuItem
             {
-                Header      = item.IsRequired ? $"{item.ModelId} (requis)" : item.ModelId,
+                Header      = item.IsRequired
+                    ? $"{item.ModelId} (requis)"
+                    : item.ModelId,
                 IsChecked   = item.IsChecked,
                 IsEnabled   = !item.IsRequired,
                 IsCheckable = !item.IsRequired
